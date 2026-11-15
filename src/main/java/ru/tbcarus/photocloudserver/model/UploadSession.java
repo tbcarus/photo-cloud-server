@@ -19,6 +19,7 @@ public class UploadSession {
     private UUID clientRequestId;
     private Long folderId;
     private UUID backupSource;
+    private Instant capturedAt;
     private String originalFilename;
     private long size;
     private String checksum;

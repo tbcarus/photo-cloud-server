@@ -22,6 +22,7 @@ import ru.tbcarus.photocloudserver.repository.UploadSessionRepository;
 import ru.tbcarus.photocloudserver.repository.UserRepository;
 import ru.tbcarus.photocloudserver.service.FileItemService;
 import ru.tbcarus.photocloudserver.service.FolderService;
+import ru.tbcarus.photocloudserver.service.metadata.VideoCaptureTime;
 import ru.tbcarus.photocloudserver.service.storage.StorageProperties;
 import ru.tbcarus.photocloudserver.util.FileUtils;
 
@@ -64,6 +65,7 @@ public class UploadSessionService {
 
     // Короткая сериализация создания гарантирует общий лимит резервирования и идемпотентность в одном Server.
     public synchronized UploadSessionDto create(CreateUploadSessionRequest request, User user) {
+        Instant capturedAt = VideoCaptureTime.parse(request.capturedAt());
         Optional<UploadSession> previous = sessions.findByUserIdAndClientRequestId(user.getId(), request.clientRequestId());
         if (previous.isPresent()) {
             UploadSession session = previous.get();
@@ -71,7 +73,8 @@ public class UploadSessionService {
                     || !Objects.equals(session.getOriginalFilename(), request.originalFilename())
                     || session.getSize() != request.size()
                     || !session.getChecksum().equalsIgnoreCase(request.checksum())
-                    || !Objects.equals(session.getBackupSource(), request.backupSource())) {
+                    || !Objects.equals(session.getBackupSource(), request.backupSource())
+                    || !Objects.equals(session.getCapturedAt(), capturedAt)) {
                 throw conflict("REQUEST_MISMATCH");
             }
             return dto(session);
@@ -95,6 +98,7 @@ public class UploadSessionService {
         session.setSize(request.size());
         session.setChecksum(request.checksum().toLowerCase(Locale.ROOT));
         session.setBackupSource(request.backupSource());
+        session.setCapturedAt(capturedAt);
         session.setState(State.UPLOADING);
         session.setCreatedAt(now());
         session.setLastActivityAt(session.getCreatedAt());
@@ -327,7 +331,7 @@ public class UploadSessionService {
         try {
             FileItemDto result = session.getResultJson() == null ? null : mapper.readValue(session.getResultJson(), FileItemDto.class);
             return new UploadSessionDto(session.getId(), session.getClientRequestId(), session.getFolderId(),
-                    session.getOriginalFilename(), session.getSize(), session.getChecksum(), session.getBackupSource(),
+                    session.getOriginalFilename(), session.getSize(), session.getChecksum(), session.getBackupSource(), session.getCapturedAt(),
                     session.getConfirmedOffset(), session.getState(), session.getCreatedAt(), session.getLastActivityAt(),
                     session.getFinishedAt(), properties.getMaxChunkSizeBytes(), result, session.getError());
         } catch (JsonProcessingException ex) { throw new IllegalStateException("Invalid upload result", ex); }

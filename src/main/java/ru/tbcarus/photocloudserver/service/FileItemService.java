@@ -31,6 +31,7 @@ import ru.tbcarus.photocloudserver.repository.FileItemRepository;
 import ru.tbcarus.photocloudserver.repository.StoredObjectRepository;
 import ru.tbcarus.photocloudserver.service.metadata.ExtractedFileMetadata;
 import ru.tbcarus.photocloudserver.service.metadata.FileMetadataExtractor;
+import ru.tbcarus.photocloudserver.service.metadata.VideoCaptureTime;
 import ru.tbcarus.photocloudserver.service.storage.FileContentDetector;
 import ru.tbcarus.photocloudserver.service.storage.FilenameSanitizer;
 import ru.tbcarus.photocloudserver.service.storage.LibraryStorage;
@@ -54,6 +55,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -90,6 +92,11 @@ public class FileItemService {
 
     // backupSource отличает загрузку механизма резервирования: только она пишет в дерево активного источника.
     public FileItemDto uploadFile(MultipartFile file, User user, Long folderId, UUID backupSource) throws IOException {
+        return uploadFile(file, user, folderId, backupSource, null);
+    }
+
+    public FileItemDto uploadFile(MultipartFile file, User user, Long folderId, UUID backupSource,
+                                  Instant videoCapturedAt) throws IOException {
         // Загрузка резервирования всегда адресна: default routing создал бы Camera до отказа.
         if (backupSource != null && folderId == null) {
             throw new IllegalArgumentException("folderId is required with backupSource");
@@ -112,7 +119,7 @@ public class FileItemService {
             FileType fileType = FileType.fromMimeType(detectedMimeType);
             ExtractedFileMetadata extractedMetadata = fileMetadataExtractor.extract(tempFile, detectedMimeType);
             LocalDateTime uploadedAt = LocalDateTime.now();
-            LocalDateTime capturedAt = extractedMetadata.getCapturedAt() == null ? uploadedAt : extractedMetadata.getCapturedAt();
+            LocalDateTime capturedAt = VideoCaptureTime.resolve(detectedMimeType, extractedMetadata, videoCapturedAt, uploadedAt);
             Folder folder = resolveTargetFolder(user, folderId, fileType, backupSource);
             String originalName = uploadName(folder, file.getOriginalFilename());
 
@@ -180,7 +187,7 @@ public class FileItemService {
         FileType type = FileType.fromMimeType(mime);
         ExtractedFileMetadata metadata = fileMetadataExtractor.extract(source, mime);
         LocalDateTime uploaded = LocalDateTime.now();
-        LocalDateTime captured = metadata.getCapturedAt() == null ? uploaded : metadata.getCapturedAt();
+        LocalDateTime captured = VideoCaptureTime.resolve(mime, metadata, session.getCapturedAt(), uploaded);
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
             folderService.lockUserTree(user);
             Folder folder = folderService.getFolderForUser(session.getFolderId(), user);

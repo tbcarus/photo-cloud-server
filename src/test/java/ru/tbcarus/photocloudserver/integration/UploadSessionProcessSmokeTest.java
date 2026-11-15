@@ -110,6 +110,56 @@ class UploadSessionProcessSmokeTest {
         } finally { kill(); }
     }
 
+    @Test
+    void videoCaptureTimeSurvivesProcessRestartBeforeCompletion() throws Exception {
+        byte[] bytes = new byte[2048];
+        java.nio.ByteBuffer.wrap(bytes).putInt(24).put("ftypisom".getBytes(StandardCharsets.US_ASCII))
+                .putInt(0).put("isomiso2".getBytes(StandardCharsets.US_ASCII));
+        String checksum = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        try {
+            start(false);
+            try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                 var insert = connection.prepareStatement("INSERT INTO users(email,password,enabled,banned) VALUES (?,?,true,false) RETURNING id")) {
+                insert.setString(1, "video-smoke-" + UUID.randomUUID() + "@test.local");
+                insert.setString(2, new BCryptPasswordEncoder().encode("pass1"));
+                long userId;
+                try (var result = insert.executeQuery()) { result.next(); userId = result.getLong(1); }
+                try (var role = connection.prepareStatement("INSERT INTO user_roles(user_id,role) VALUES (?, 'USER')")) {
+                    role.setLong(1, userId);
+                    role.executeUpdate();
+                }
+                // Используем созданный адрес из БД для авторизации после рестарта.
+                try (var email = connection.prepareStatement("SELECT email FROM users WHERE id=?")) {
+                    email.setLong(1, userId);
+                    try (var result = email.executeQuery()) {
+                        result.next();
+                        token = json(send("POST", "/api/v1/auth/login", "application/json",
+                                mapper.writeValueAsBytes(Map.of("email", result.getString(1), "password", "pass1"))))
+                                .get("accessToken").asText();
+                    }
+                }
+            }
+            long camera = json(send("POST", "/api/v1/folders/camera", null, null)).get("id").asLong();
+            String create = mapper.writeValueAsString(Map.of("clientRequestId", UUID.randomUUID().toString(),
+                    "folderId", camera, "originalFilename", "movie.mp4", "size", bytes.length,
+                    "checksum", checksum, "capturedAt", "2024-01-01T00:30:00+03:00"));
+            JsonNode session = json(send("POST", "/api/v1/upload-sessions", "application/json", create.getBytes(StandardCharsets.UTF_8)));
+            String path = "/api/v1/upload-sessions/" + session.get("id").asText();
+            assertThat(session.get("capturedAt").asText()).isEqualTo("2023-12-31T21:30:00Z");
+            kill();
+            start(false);
+            assertThat(json(send("GET", path, null, null)).get("capturedAt").asText()).isEqualTo("2023-12-31T21:30:00Z");
+            assertThat(patch(path, 0, bytes).statusCode()).isEqualTo(200);
+            assertThat(send("POST", path + "/complete", null, null).statusCode()).isEqualTo(202);
+            kill();
+            start(true);
+            JsonNode completed = awaitCompleted(path);
+            assertThat(completed.get("result").get("capturedAt").asText()).isEqualTo("2023-12-31T21:30:00");
+            assertThat(json(send("POST", path + "/complete", null, null)).get("result").get("capturedAt").asText())
+                    .isEqualTo("2023-12-31T21:30:00");
+        } finally { kill(); }
+    }
+
     private void start(boolean finalize) throws Exception {
         try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
         assertThat(port).isNotEqualTo(8080);

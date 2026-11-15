@@ -9,4 +9,10 @@ public record CreateUploadSessionRequest(
         @NotBlank @Size(max = 255) String originalFilename,
         @Positive long size,
         @NotNull @Pattern(regexp = "[0-9a-fA-F]{64}") String checksum,
-        UUID backupSource) { }
+        UUID backupSource,
+        String capturedAt) {
+    public CreateUploadSessionRequest(UUID clientRequestId, Long folderId, String originalFilename,
+                                      long size, String checksum, UUID backupSource) {
+        this(clientRequestId, folderId, originalFilename, size, checksum, backupSource, null);
+    }
+}

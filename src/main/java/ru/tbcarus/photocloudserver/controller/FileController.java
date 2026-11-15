@@ -31,6 +31,7 @@ import ru.tbcarus.photocloudserver.model.dto.MoveFileRequest;
 import ru.tbcarus.photocloudserver.model.dto.PageResponse;
 import ru.tbcarus.photocloudserver.model.dto.RenameFileRequest;
 import ru.tbcarus.photocloudserver.service.FileItemService;
+import ru.tbcarus.photocloudserver.service.metadata.VideoCaptureTime;
 import ru.tbcarus.photocloudserver.service.storage.OpenedFile;
 import ru.tbcarus.photocloudserver.service.sync.ChecksumSyncService;
 import ru.tbcarus.photocloudserver.service.thumbnail.ThumbnailService;
@@ -69,8 +70,9 @@ public class FileController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "folderId", required = false) Long folderId,
             @RequestParam(value = "backupSource", required = false) UUID backupSource,
+            @RequestParam(value = "capturedAt", required = false) String capturedAt,
             @AuthenticationPrincipal User user) throws IOException {
-        return ResponseEntity.ok(fileItemService.uploadFile(file, user, folderId, backupSource));
+        return ResponseEntity.ok(fileItemService.uploadFile(file, user, folderId, backupSource, VideoCaptureTime.parse(capturedAt)));
     }
 
     // Явный upload endpoint делает новый контракт заметным, но использует тот же pipeline.
@@ -80,8 +82,9 @@ public class FileController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "folderId", required = false) Long folderId,
             @RequestParam(value = "backupSource", required = false) UUID backupSource,
+            @RequestParam(value = "capturedAt", required = false) String capturedAt,
             @AuthenticationPrincipal User user) throws IOException {
-        return ResponseEntity.ok(fileItemService.uploadFile(file, user, folderId, backupSource));
+        return ResponseEntity.ok(fileItemService.uploadFile(file, user, folderId, backupSource, VideoCaptureTime.parse(capturedAt)));
     }
 
     // Без folderId — все файлы текущего пользователя; с folderId — прямые файлы доступной для чтения папки.
