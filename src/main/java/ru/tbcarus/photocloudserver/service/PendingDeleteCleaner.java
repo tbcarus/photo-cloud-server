@@ -14,7 +14,6 @@ import ru.tbcarus.photocloudserver.repository.FolderRepository;
 import ru.tbcarus.photocloudserver.repository.UserRepository;
 import ru.tbcarus.photocloudserver.service.storage.LibraryStorage;
 import ru.tbcarus.photocloudserver.service.storage.StoragePathResolver;
-import ru.tbcarus.photocloudserver.service.storage.StorageProperties;
 import ru.tbcarus.photocloudserver.util.FileUtils;
 
 import java.io.IOException;
@@ -48,7 +47,6 @@ public class PendingDeleteCleaner {
     private final FileItemService fileItemService;
     private final LibraryStorage libraryStorage;
     private final StoragePathResolver storagePathResolver;
-    private final StorageProperties storageProperties;
     private final PlatformTransactionManager transactionManager;
     private final ReentrantLock running = new ReentrantLock();
 
@@ -162,13 +160,22 @@ public class PendingDeleteCleaner {
 
     // Совпадения ID недостаточно: файл должен исчезнуть со своего места и совпасть содержимым.
     private boolean isSameFile(FileItem file, Path entry) {
-        if (Files.exists(libraryStorage.physicalPath(file), LinkOption.NOFOLLOW_LINKS)
-                || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.notExists(libraryStorage.physicalPath(file), LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
-        try (InputStream input = Files.newInputStream(entry)) {
-            String checksum = FileUtils.writeAndCalculateSHA256(input, OutputStream.nullOutputStream(), storageProperties.getMaxFileSizeBytes()).checksum();
-            return checksum.equals(file.getStoredObject().getChecksum());
+        try {
+            libraryStorage.ensureInsideStorage(entry);
+            BasicFileAttributes attributes = Files.readAttributes(entry, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            Long expectedSize = file.getStoredObject().getSize();
+            if (!attributes.isRegularFile() || attributes.isOther() || attributes.isSymbolicLink()
+                    || expectedSize == null || expectedSize < 0 || attributes.size() != expectedSize) {
+                return false;
+            }
+            // Лимит чтения задаёт сохранённый объект, а не текущие правила приёма загрузок.
+            try (InputStream input = Files.newInputStream(entry, LinkOption.NOFOLLOW_LINKS)) {
+                var actual = FileUtils.writeAndCalculateSHA256(input, OutputStream.nullOutputStream(), expectedSize);
+                return actual.size() == expectedSize && actual.checksum().equals(file.getStoredObject().getChecksum());
+            }
         } catch (IOException ex) {
             log.warn("Не удалось проверить {}", entry, ex);
             return false;

@@ -3,6 +3,8 @@ package ru.tbcarus.photocloudserver.integration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.springframework.http.HttpHeaders;
@@ -14,6 +16,8 @@ import java.io.FileInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.DosFileAttributeView;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -192,21 +196,69 @@ class PendingDeleteIntegrationTest extends LibraryAcceptanceSupport {
         assertThat(pendingDeleteCount()).isZero();
     }
 
-    @Test
-    void commitFailureLeavesObjectMarkedForDeletionByItsMove() throws Exception {
-        FileItemDto file = upload(token, "a.txt", "text/plain", "x".getBytes(), rootId);
+    @ParameterizedTest
+    @ValueSource(longs = {3, 52428800, 52428801})
+    void commitFailureLeavesObjectMarkedForDeletionByItsMove(long size) throws Exception {
+        FileItemDto file = storedFile(size);
         failOnCommit("file_item");
 
         assertThat(status(deleteFile(file.getId()))).isGreaterThanOrEqualTo(500);
 
         assertThat(fileItemRepository.findAll()).hasSize(1);
+        assertThat(storedObjectRepository.findAll()).hasSize(1);
+        assertThat(Files.exists(library("a.txt"))).isFalse();
+        assertThat(Files.size(pending("file-" + file.getId()))).isEqualTo(size);
         assertThat(Files.exists(pending("file-" + file.getId()))).isTrue();
 
         dropTrigger();
         pendingDeleteCleaner.clean();
 
         assertThat(fileItemRepository.findAll()).isEmpty();
+        assertThat(storedObjectRepository.findAll()).isEmpty();
+        assertThat(Files.exists(library("a.txt"))).isFalse();
         assertThat(pendingDeleteCount()).isZero();
+        pendingDeleteCleaner.clean();
+        assertThat(pendingDeleteCount()).isZero();
+    }
+
+    @Test
+    void largePendingFileWithChangedLastByteIsNotReleased() throws Exception {
+        FileItemDto file = storedFile(52428801);
+        moveToPending(library("a.txt"), "file-" + file.getId());
+        Path entry = pending("file-" + file.getId());
+        try (var bytes = new java.io.RandomAccessFile(entry.toFile(), "rw")) {
+            bytes.seek(52428800);
+            bytes.write(99);
+        }
+        FileItemDto good = upload(token, "good.txt", "text/plain", "good".getBytes(), rootId);
+        moveToPending(library("good.txt"), "file-" + good.getId());
+        pendingDeleteCleaner.clean();
+        assertThat(fileItemRepository.findById(file.getId())).isPresent();
+        assertThat(storedObjectRepository.findAll()).hasSize(1);
+        assertThat(Files.size(entry)).isEqualTo(52428801);
+        assertThat(fileItemRepository.findById(good.getId())).isEmpty();
+        assertThat(Files.exists(pending("file-" + good.getId()))).isFalse();
+    }
+
+    // Эквивалент завершённой resumable-загрузки: готовые байты и StoredObject, без увеличения multipart-лимита.
+    private FileItemDto storedFile(long size) throws Exception {
+        FileItemDto file = upload(token, "a.txt", "text/plain", "x".getBytes(), rootId);
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[8192];
+        java.util.Arrays.fill(buffer, (byte) 'x');
+        try (var output = Files.newOutputStream(library("a.txt"))) {
+            for (long left = size; left > 0;) {
+                int count = (int) Math.min(left, buffer.length);
+                output.write(buffer, 0, count);
+                digest.update(buffer, 0, count);
+                left -= count;
+            }
+        }
+        String checksum = HexFormat.of().formatHex(digest.digest());
+        jdbcTemplate.update("UPDATE stored_object SET size = ?, checksum = ? WHERE id = ?", size,
+                checksum, findFileItem(file.getId()).getStoredObject().getId());
+        jdbcTemplate.update("UPDATE file_item SET checksum = ? WHERE id = ?", checksum, file.getId());
+        return file;
     }
 
     @Test
