@@ -7,7 +7,6 @@ import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -19,6 +18,7 @@ import ru.tbcarus.photocloudserver.model.UploadSession.State;
 import ru.tbcarus.photocloudserver.model.User;
 import ru.tbcarus.photocloudserver.model.dto.*;
 import ru.tbcarus.photocloudserver.repository.UploadSessionRepository;
+import ru.tbcarus.photocloudserver.repository.UploadSessionRepository.ScanKey;
 import ru.tbcarus.photocloudserver.repository.UserRepository;
 import ru.tbcarus.photocloudserver.service.FileItemService;
 import ru.tbcarus.photocloudserver.service.FolderService;
@@ -168,28 +168,60 @@ public class UploadSessionService {
 
     @Scheduled(fixedDelayString = "${upload.maintenance-interval}")
     public void maintain() {
-        for (int page = 0; ; page++) {
-            List<UUID> batch = sessions.sessionIds(PageRequest.of(page, 100));
-            if (batch.isEmpty()) break;
-            for (UUID id : batch) maintainSession(id);
-        }
+        Instant checkedAt = now();
+        Instant resultCutoff = checkedAt.minus(properties.getResultTtl());
+        scan(sessions.maintenanceUpper(), sessions::maintenanceKeys, id -> maintainSession(id, checkedAt));
+        scan(sessions.expiredUpper(resultCutoff),
+                (afterTime, afterId, upperTime, upperId, limit) ->
+                        sessions.expiredKeys(resultCutoff, afterTime, afterId, upperTime, upperId, limit),
+                id -> deleteExpiredResult(id, resultCutoff));
         submitFinalization();
     }
 
-    private void maintainSession(UUID id) {
+    @FunctionalInterface
+    private interface KeyPage {
+        List<ScanKey> load(Instant afterTime, UUID afterId, Instant upperTime, UUID upperId, int limit);
+    }
+
+    private void scan(Optional<ScanKey> boundary, KeyPage query, java.util.function.Consumer<UUID> action) {
+        if (boundary.isEmpty()) return;
+        ScanKey upper = boundary.get();
+        Instant afterTime = null;
+        UUID afterId = null;
+        while (!Thread.currentThread().isInterrupted()) {
+            List<ScanKey> batch = query.load(afterTime, afterId, upper.getTime(), upper.getId(), 100);
+            if (batch.isEmpty()) return;
+            for (ScanKey key : batch) {
+                if (Thread.currentThread().isInterrupted()) return;
+                // Продвигаемся по отобранным ключам независимо от блокировки и исхода обработки.
+                afterTime = key.getTime();
+                afterId = key.getId();
+                try { action.accept(key.getId()); }
+                catch (Exception ex) { log.warn("Повторим обработку сессии {}", key.getId(), ex); }
+            }
+            if (batch.size() < 100 || (afterTime.equals(upper.getTime()) && afterId.equals(upper.getId()))) return;
+        }
+    }
+
+    private void deleteExpiredResult(UUID id, Instant cutoff) {
+        if (!locks.acquire(id)) return;
+        try {
+            UploadSession current = sessions.findById(id).orElse(null);
+            if (current != null && current.terminal() && current.isCleaned()
+                    && current.getFinishedAt().isBefore(cutoff)) sessions.deleteById(id);
+        } finally { locks.release(id); }
+    }
+
+    private void maintainSession(UUID id, Instant checkedAt) {
         if (!locks.acquire(id)) return;
         try {
             UploadSession session = sessions.findById(id).orElse(null);
-            if (session == null) return;
-            if (!session.terminal() && session.getLastActivityAt().plus(properties.getInactivityTtl()).isBefore(Instant.now())) {
+            if (session == null || session.isCleaned()) return;
+            if (!session.terminal() && session.getLastActivityAt().plus(properties.getInactivityTtl()).isBefore(checkedAt)) {
                 finish(session, State.EXPIRED, "UPLOAD_EXPIRED");
             }
             if (session.terminal()) {
                 cleanup(session);
-                UploadSession latest = sessions.findById(id).orElseThrow();
-                if (latest.isCleaned() && latest.getFinishedAt().plus(properties.getResultTtl()).isBefore(Instant.now())) {
-                    sessions.deleteById(id);
-                }
             } else if (session.getState() == State.UPLOADING) {
                 reconcile(session);
                 storage.discardChunk(id);
@@ -203,14 +235,7 @@ public class UploadSessionService {
         if (!finalizerBusy.compareAndSet(false, true)) return;
         finalizer.submit(() -> {
             try {
-                for (int page = 0; !Thread.currentThread().isInterrupted(); page++) {
-                    List<UUID> batch = sessions.finalizingIds(PageRequest.of(page, 100));
-                    if (batch.isEmpty()) break;
-                    for (UUID id : batch) {
-                        if (Thread.currentThread().isInterrupted()) return;
-                        finalizeSession(id);
-                    }
-                }
+                scan(sessions.finalizingUpper(), sessions::finalizingKeys, this::finalizeSession);
             }
             finally { finalizerBusy.set(false); }
         });
