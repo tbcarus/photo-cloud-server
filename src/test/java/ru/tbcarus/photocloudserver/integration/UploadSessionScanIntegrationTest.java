@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
-import org.springframework.test.util.ReflectionTestUtils;
 import ru.tbcarus.photocloudserver.model.UploadSession;
 import ru.tbcarus.photocloudserver.model.User;
 import ru.tbcarus.photocloudserver.repository.UploadSessionRepository;
@@ -47,7 +46,7 @@ class UploadSessionScanIntegrationTest extends AbstractIntegrationTest {
     }
 
     private void awaitFinalizer() throws Exception {
-        ((ExecutorService) ReflectionTestUtils.getField(service, "finalizer")).submit(() -> {}).get(60, TimeUnit.SECONDS);
+        FinalizationTestSupport.awaitIdle(service);
     }
 
     private void pass() throws Exception {
@@ -91,15 +90,21 @@ class UploadSessionScanIntegrationTest extends AbstractIntegrationTest {
         pass();
         List<String> full = List.copyOf(SqlCounter.SQL);
         System.out.printf("P03.1 measured upload_sessions SQL: empty=%d, live1000=%d%n", empty.size(), full.size());
-        assertThat(empty).hasSize(3);
+        assertThat(empty).hasSize(4);
         assertThat(full).hasSize(empty.size()).allSatisfy(sql -> {
             assertThat(sql).doesNotContainIgnoringCase("offset").doesNotContainIgnoringCase("count(");
-            assertThat(sql).containsIgnoringCase("limit 1");
+            assertThat(sql.toLowerCase(Locale.ROOT)).satisfiesAnyOf(
+                    value -> assertThat(value).contains("limit 1"),
+                    value -> assertThat(value).startsWith("update upload_sessions").contains("finalization_attempts"));
         });
         verify(sessions, never()).findById(any());
         verify(sessions, never()).maintenanceKeys(any(), any(), any(), any(), anyInt());
         verify(sessions, never()).expiredKeys(any(), any(), any(), any(), any(), anyInt());
         verify(sessions, never()).finalizingKeys(any(), any(), any(), any(), anyInt());
+        SqlCounter.SQL.clear();
+        org.awaitility.Awaitility.await().during(java.time.Duration.ofMillis(600))
+                .atMost(java.time.Duration.ofSeconds(2)).untilAsserted(() -> assertThat(SqlCounter.SQL).isEmpty());
+        System.out.println("P03.2 idle finalizer SQL between maintenance passes: 0");
         mockMvc.perform(get("/api/v1/upload-sessions/" + ids.get(0)).header("Authorization", authHeader(token)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("CANCELLED"));
     }
@@ -115,7 +120,7 @@ class UploadSessionScanIntegrationTest extends AbstractIntegrationTest {
                 UUID.randomUUID(), folders.getOrCreateRoot(owner).getId(), "published.bin", bytes.length, sha256(bytes), null), owner);
         service.patch(receipt.id(), owner, 0, bytes.length, new java.io.ByteArrayInputStream(bytes));
         service.complete(receipt.id(), owner);
-        service.finalizeSession(receipt.id());
+        awaitFinalizer();
         var published = physicalPath(findFileItem(service.get(receipt.id(), owner).result().getId()));
         jdbcTemplate.update("update upload_sessions set finished_at=? where id=?", Timestamp.from(finished), receipt.id());
         clearInvocations(sessions);

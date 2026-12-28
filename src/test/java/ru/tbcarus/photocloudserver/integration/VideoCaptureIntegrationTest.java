@@ -121,7 +121,7 @@ class VideoCaptureIntegrationTest extends AbstractIntegrationTest {
         assertThat(sessions.findById(created.id()).orElseThrow().getCapturedAt()).isEqualTo(created.capturedAt());
         sessionsService.patch(created.id(), owner, 0, bytes.length, new ByteArrayInputStream(bytes));
         assertThat(sessionsService.complete(created.id(), owner).state()).isEqualTo(UploadSession.State.FINALIZING);
-        sessionsService.finalizeSession(created.id());
+        ru.tbcarus.photocloudserver.service.upload.FinalizationTestSupport.awaitIdle(sessionsService);
         UploadSessionDto completed = sessionsService.get(created.id(), owner);
         assertThat(completed.state()).isEqualTo(UploadSession.State.COMPLETED);
         assertThat(completed.result().getCapturedAt()).isEqualTo(LocalDateTime.parse("2023-12-31T21:30:00"));
@@ -134,7 +134,7 @@ class VideoCaptureIntegrationTest extends AbstractIntegrationTest {
         UploadSessionDto duplicateSession = sessionsService.create(duplicateRequest, owner);
         sessionsService.patch(duplicateSession.id(), owner, 0, bytes.length, new ByteArrayInputStream(bytes));
         sessionsService.complete(duplicateSession.id(), owner);
-        sessionsService.finalizeSession(duplicateSession.id());
+        ru.tbcarus.photocloudserver.service.upload.FinalizationTestSupport.awaitIdle(sessionsService);
         FileItemDto duplicate = sessionsService.get(duplicateSession.id(), owner).result();
         assertThat(duplicate.getId()).isEqualTo(completed.result().getId());
         assertThat(duplicate.getCapturedAt()).isEqualTo(completed.result().getCapturedAt());

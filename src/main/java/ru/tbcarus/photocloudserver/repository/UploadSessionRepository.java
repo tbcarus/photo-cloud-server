@@ -3,6 +3,7 @@ package ru.tbcarus.photocloudserver.repository;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.transaction.annotation.Transactional;
 import ru.tbcarus.photocloudserver.model.UploadSession;
 import java.time.Instant;
 import java.util.List;
@@ -25,10 +26,19 @@ public interface UploadSessionRepository extends JpaRepository<UploadSession, UU
     interface ScanKey {
         UUID getId();
         Instant getTime();
+        Instant getRetryAt();
     }
 
     String PENDING = " from upload_sessions where cleaned = false";
-    String FINALIZING = " from upload_sessions where state = 'FINALIZING'";
+    int MAX_FINALIZATION_ATTEMPTS = 4;
+    String FINALIZING = " from upload_sessions where state = 'FINALIZING'"
+            + " and finalization_attempts < " + MAX_FINALIZATION_ATTEMPTS;
+
+    @Transactional
+    @Modifying
+    @Query("update UploadSession s set s.finalizationAttempts = 0, s.finalizationRetryAt = null"
+            + " where s.state = 'FINALIZING' and s.finalizationAttempts >= " + MAX_FINALIZATION_ATTEMPTS)
+    void resetExhaustedFinalizations();
     String EXPIRED = " from upload_sessions where cleaned = true"
             + " and state in ('COMPLETED', 'CANCELLED', 'FAILED', 'EXPIRED') and finished_at < :cutoff";
     // Без OR по nullable-курсору: нижняя граница остаётся Index Cond и в generic plan PostgreSQL.
@@ -46,7 +56,7 @@ public interface UploadSessionRepository extends JpaRepository<UploadSession, UU
     @Query(value = "select id, created_at as time" + FINALIZING + " order by created_at desc, id desc limit 1", nativeQuery = true)
     Optional<ScanKey> finalizingUpper();
 
-    @Query(value = "select id, created_at as time" + FINALIZING + CREATED_WINDOW, nativeQuery = true)
+    @Query(value = "select id, created_at as time, finalization_retry_at as retryAt" + FINALIZING + CREATED_WINDOW, nativeQuery = true)
     List<ScanKey> finalizingKeys(Instant afterTime, UUID afterId, Instant upperTime, UUID upperId, int limit);
 
     @Query(value = "select id, finished_at as time" + EXPIRED + " order by finished_at desc, id desc limit 1", nativeQuery = true)

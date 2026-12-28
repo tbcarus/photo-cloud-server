@@ -19,6 +19,7 @@ public class UploadProperties {
     @Min(1) private long maxChunkSizeBytes;
     @Min(1) private long maxReservedBytes;
     @Min(1) private int maxConcurrentChunks;
+    @Min(1) private int maxConcurrentFinalizations;
     @NotNull private Duration inactivityTtl;
     @NotNull private Duration resultTtl;
     @NotNull private Duration maintenanceInterval;

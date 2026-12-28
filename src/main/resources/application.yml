@@ -61,9 +61,10 @@ upload:
   max-chunk-size-bytes: 16777216 # 16 MiB
   max-reserved-bytes: 42949672960 # 40 GiB незавершённых сессий: два максимальных файла
   max-concurrent-chunks: 4 # максимум 64 MiB дополнительных временных блоков
+  max-concurrent-finalizations: 1
   inactivity-ttl: P30D
   result-ttl: P30D
-  maintenance-interval: PT10S # восстановление, финализация и повтор очистки
+  maintenance-interval: PT5M # страховочная сверка и повтор очистки
 
 auth:
   request:

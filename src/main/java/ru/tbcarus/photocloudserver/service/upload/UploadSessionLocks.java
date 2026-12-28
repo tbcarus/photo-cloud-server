@@ -9,7 +9,21 @@ import java.util.UUID;
 @Component
 public class UploadSessionLocks {
     private final Map<UUID, Boolean> busy = new HashMap<>();
+    private final Map<UUID, Runnable> available = new HashMap<>();
 
     public synchronized boolean acquire(UUID id) { return busy.putIfAbsent(id, Boolean.TRUE) == null; }
-    public synchronized void release(UUID id) { busy.remove(id); }
+    public synchronized boolean acquireOrNotify(UUID id, Runnable signal) {
+        if (acquire(id)) return true;
+        available.put(id, signal);
+        return false;
+    }
+
+    public void release(UUID id) {
+        Runnable signal;
+        synchronized (this) {
+            busy.remove(id);
+            signal = available.remove(id);
+        }
+        if (signal != null) signal.run();
+    }
 }

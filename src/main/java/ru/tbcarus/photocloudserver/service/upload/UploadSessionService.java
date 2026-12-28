@@ -7,6 +7,10 @@ import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -27,13 +31,12 @@ import ru.tbcarus.photocloudserver.service.storage.StorageProperties;
 import ru.tbcarus.photocloudserver.util.FileUtils;
 
 import java.io.*;
-import java.nio.file.Files;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 @RequiredArgsConstructor
@@ -50,18 +53,24 @@ public class UploadSessionService {
     private final PlatformTransactionManager transactionManager;
     private final ObjectMapper mapper;
     private Semaphore receivers;
-    private final AtomicBoolean finalizerBusy = new AtomicBoolean();
-    private final ExecutorService finalizer = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "upload-finalizer");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private UploadFinalizationQueue finalizations;
+    private static final List<Duration> FINALIZATION_RETRY_DELAYS = List.of(
+            Duration.ofSeconds(1), Duration.ofSeconds(5), Duration.ofSeconds(30));
 
     @PostConstruct
-    void initialize() { receivers = new Semaphore(properties.getMaxConcurrentChunks()); }
+    void initialize() {
+        receivers = new Semaphore(properties.getMaxConcurrentChunks());
+        finalizations = new UploadFinalizationQueue(sessions, locks, properties.getMaxConcurrentFinalizations(), this::finalizeLocked);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void startFinalization() {
+        sessions.resetExhaustedFinalizations();
+        submitFinalization();
+    }
 
     @PreDestroy
-    void stop() { finalizer.shutdownNow(); }
+    void stop() { if (finalizations != null) finalizations.stop(); }
 
     // Короткая сериализация создания гарантирует общий лимит резервирования и идемпотентность в одном Server.
     public synchronized UploadSessionDto create(CreateUploadSessionRequest request, User user) {
@@ -142,15 +151,31 @@ public class UploadSessionService {
         UploadSession current = owned(id, user);
         if (current.getState() != State.UPLOADING) return dto(current);
         acquire(id);
+        boolean[] completionRegistered = {false};
         try {
-            UploadSession session = owned(id, user);
-            if (session.getState() != State.UPLOADING) return dto(session);
-            requireUploading(session);
-            if (session.getConfirmedOffset() != session.getSize()) throw conflict("UPLOAD_INCOMPLETE");
-            session.setState(State.FINALIZING);
-            session.setLastActivityAt(now());
-            return dto(sessions.saveAndFlush(session));
-        } finally { locks.release(id); }
+            UploadSession writable = owned(id, user);
+            if (writable.getState() != State.UPLOADING) return dto(writable);
+            // Сохраняем прежний терминальный исход истечения TTL перед ответом 409.
+            requireUploading(writable);
+            if (writable.getConfirmedOffset() != writable.getSize()) throw conflict("UPLOAD_INCOMPLETE");
+            // REQUIRED: при внешней транзакции UUID остаётся занят до её фактического завершения.
+            return new TransactionTemplate(transactionManager).execute(status -> {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCompletion(int outcome) {
+                        locks.release(id);
+                        if (outcome == STATUS_COMMITTED) submitFinalization();
+                    }
+                });
+                completionRegistered[0] = true;
+                UploadSession session = owned(id, user);
+                if (session.getState() != State.UPLOADING) return dto(session);
+                session.setState(State.FINALIZING);
+                session.setLastActivityAt(now());
+                return dto(sessions.saveAndFlush(session));
+            });
+        } finally {
+            if (!completionRegistered[0]) locks.release(id);
+        }
     }
 
     public UploadSessionDto cancel(UUID id, User user) {
@@ -166,7 +191,7 @@ public class UploadSessionService {
         } finally { locks.release(id); }
     }
 
-    @Scheduled(fixedDelayString = "${upload.maintenance-interval}")
+    @Scheduled(fixedDelayString = "${upload.maintenance-interval}", initialDelayString = "${upload.maintenance-interval}")
     public void maintain() {
         Instant checkedAt = now();
         Instant resultCutoff = checkedAt.minus(properties.getResultTtl());
@@ -175,6 +200,7 @@ public class UploadSessionService {
                 (afterTime, afterId, upperTime, upperId, limit) ->
                         sessions.expiredKeys(resultCutoff, afterTime, afterId, upperTime, upperId, limit),
                 id -> deleteExpiredResult(id, resultCutoff));
+        sessions.resetExhaustedFinalizations();
         submitFinalization();
     }
 
@@ -231,37 +257,33 @@ public class UploadSessionService {
         } finally { locks.release(id); }
     }
 
-    private void submitFinalization() {
-        if (!finalizerBusy.compareAndSet(false, true)) return;
-        finalizer.submit(() -> {
-            try {
-                scan(sessions.finalizingUpper(), sessions::finalizingKeys, this::finalizeSession);
-            }
-            finally { finalizerBusy.set(false); }
-        });
+    void submitFinalization() {
+        try { finalizations.signal(); }
+        catch (RuntimeException ex) { log.warn("Финализацию подхватит штатная сверка", ex); }
     }
 
     // Устойчивая очередь — FINALIZING в БД. После перезапуска хеширование и регистрация повторяются.
     public void finalizeSession(UUID id) {
         if (!locks.acquire(id)) return;
+        try { finalizeLocked(id); }
+        finally { locks.release(id); }
+    }
+
+    private void finalizeLocked(UUID id) {
         try {
             UploadSession session = sessions.findById(id).orElseThrow();
-            if (session.getState() != State.FINALIZING) return;
+            if (session.getState() != State.FINALIZING || Thread.currentThread().isInterrupted()) return;
+            if (session.getFinalizationAttempts() >= UploadSessionRepository.MAX_FINALIZATION_ATTEMPTS
+                    || (session.getFinalizationRetryAt() != null && session.getFinalizationRetryAt().isAfter(now()))) return;
+            session.setFinalizationAttempts(session.getFinalizationAttempts() + 1);
+            session.setFinalizationRetryAt(null);
+            sessions.saveAndFlush(session);
             User user = users.findById(session.getUserId()).orElseThrow();
             // Сначала убираем публикацию прерванной попытки, затем проверяем файл сборки.
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> folders.lockUserTree(user));
             session = sessions.findById(id).orElseThrow();
             if (!reconcile(session)) return;
-            FileUtils.StreamedFileInfo actual;
-            try (InputStream input = new FilterInputStream(Files.newInputStream(storage.data(id))) {
-                @Override
-                public int read(byte[] bytes, int offset, int length) throws IOException {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-                    return super.read(bytes, offset, length);
-                }
-            }) {
-                actual = FileUtils.writeAndCalculateSHA256(input, OutputStream.nullOutputStream(), properties.getMaxFileSizeBytes());
-            }
+            FileUtils.StreamedFileInfo actual = storage.hash(id, properties.getMaxFileSizeBytes());
             if (actual.size() != session.getSize() || !actual.checksum().equals(session.getChecksum())) {
                 finish(session, State.FAILED, "CHECKSUM_MISMATCH");
                 cleanup(session);
@@ -275,7 +297,19 @@ public class UploadSessionService {
         } catch (Exception ex) {
             // Включая неизвестный исход COMMIT: не перезаписываем возможный COMPLETED терминальной ошибкой.
             log.warn("Повторим финализацию сессии {}", id, ex);
-        } finally { locks.release(id); }
+            deferFinalization(id);
+        }
+    }
+
+    private void deferFinalization(UUID id) {
+        UploadSession current = sessions.findById(id).orElseThrow();
+        if (current.getState() != State.FINALIZING || Thread.currentThread().isInterrupted()) return;
+        int attempt = current.getFinalizationAttempts();
+        if (attempt > 0 && attempt <= FINALIZATION_RETRY_DELAYS.size()) {
+            current.setFinalizationRetryAt(now().plus(FINALIZATION_RETRY_DELAYS.get(attempt - 1)));
+            sessions.saveAndFlush(current);
+            submitFinalization();
+        }
     }
 
     private void publish(UploadSession session, Path destination, FileItemDto result) {

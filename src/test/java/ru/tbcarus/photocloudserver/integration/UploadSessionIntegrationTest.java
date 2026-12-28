@@ -25,7 +25,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class UploadSessionIntegrationTest extends AbstractIntegrationTest {
-    @Autowired UploadSessionService service;
+    @MockitoSpyBean UploadSessionService service;
     @Autowired UploadSessionRepository sessions;
     @Autowired FolderService folders;
     @MockitoSpyBean UploadStorage storage;
@@ -34,6 +34,13 @@ class UploadSessionIntegrationTest extends AbstractIntegrationTest {
     private static final String URL = "/api/v1/upload-sessions";
     private static final byte[] BYTES = new byte[2048];
     static { new Random(42).nextBytes(BYTES); }
+
+    @org.junit.jupiter.api.BeforeEach
+    void controlFaultInjectionBoundary() {
+        FinalizationTestSupport.awaitIdle(service);
+        // Эти тесты внедряют сбои между complete и ручной обработкой; события проверяются отдельно.
+        FinalizationTestSupport.suppressSignals(service);
+    }
 
     private User user() { return createUser(UUID.randomUUID() + "@test.local", "pass1"); }
     private CreateUploadSessionRequest request(User user, String name, byte[] bytes) {
@@ -285,6 +292,7 @@ class UploadSessionIntegrationTest extends AbstractIntegrationTest {
         assertThat(service.get(session.id(), owner).state()).isEqualTo(UploadSession.State.FINALIZING);
         assertThat(fileItemRepository.count()).isZero();
         reset(storage);
+        jdbcTemplate.update("update upload_sessions set finalization_retry_at=null where id=?", session.id());
         service.finalizeSession(session.id());
         assertThat(service.get(session.id(), owner).state()).isEqualTo(UploadSession.State.COMPLETED);
         assertThat(fileItemRepository.count()).isEqualTo(1);

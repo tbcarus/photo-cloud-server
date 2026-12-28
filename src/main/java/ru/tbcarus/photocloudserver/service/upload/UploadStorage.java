@@ -6,6 +6,7 @@ import ru.tbcarus.photocloudserver.exception.FileSizeLimitExceededException;
 import ru.tbcarus.photocloudserver.model.UploadSession;
 import ru.tbcarus.photocloudserver.service.storage.LibraryStorage;
 import ru.tbcarus.photocloudserver.service.storage.StoragePathResolver;
+import ru.tbcarus.photocloudserver.util.FileUtils;
 
 import java.io.*;
 import java.nio.ByteBuffer;
@@ -21,6 +22,17 @@ public class UploadStorage {
 
     public Path data(UUID id) { return directory().resolve(id + ".data"); }
     public Path chunk(UUID id) { return directory().resolve(id + ".chunk"); }
+
+    public FileUtils.StreamedFileInfo hash(UUID id, long maximum) throws IOException {
+        try (InputStream input = new FilterInputStream(Files.newInputStream(data(id))) {
+            @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                return super.read(bytes, offset, length);
+            }
+        }) {
+            return FileUtils.writeAndCalculateSHA256(input, OutputStream.nullOutputStream(), maximum);
+        }
+    }
     private Path directory() { return paths.rootPath().resolve(".upload-sessions"); }
 
     public void prepare() throws IOException {

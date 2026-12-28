@@ -35,6 +35,8 @@ public class UploadSession {
     @Column(columnDefinition = "text")
     private String publicationPath;
     private boolean cleaned;
+    private int finalizationAttempts;
+    private Instant finalizationRetryAt;
 
     public boolean terminal() {
         return state != State.UPLOADING && state != State.FINALIZING;

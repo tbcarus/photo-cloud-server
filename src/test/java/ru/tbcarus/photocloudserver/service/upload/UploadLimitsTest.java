@@ -40,6 +40,8 @@ class UploadLimitsTest {
         assertThat(storage.getMaxFileSizeBytes()).isEqualTo(50L * 1024 * 1024);
         assertThat(upload.getMaxFileSizeBytes()).isEqualTo(20L * 1024 * 1024 * 1024);
         assertThat(upload.getMaxChunkSizeBytes()).isEqualTo(16L * 1024 * 1024);
+        assertThat(upload.getMaxConcurrentFinalizations()).isEqualTo(1);
+        assertThat(upload.getMaintenanceInterval()).isEqualTo(java.time.Duration.ofMinutes(5));
         UploadSessionRepository repository = mock(UploadSessionRepository.class);
         when(repository.saveAndFlush(any())).thenAnswer(invocation -> invocation.getArgument(0));
         UploadSessionService service = new UploadSessionService(repository, mock(UserRepository.class), upload, storage,
@@ -56,6 +58,21 @@ class UploadLimitsTest {
             assertThatThrownBy(() -> service.create(request(storage.getMaxFileSizeBytes() + 1), user))
                     .hasMessage("UPLOAD_CAPACITY_EXCEEDED");
         } finally { service.stop(); }
+    }
+
+    @Test
+    void bindingRejectsNonPositiveFinalizerCount() {
+        var runner = new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withUserConfiguration(UploadProperties.class,
+                        org.springframework.boot.autoconfigure.validation.ValidationAutoConfiguration.class,
+                        org.springframework.boot.autoconfigure.context.ConfigurationPropertiesAutoConfiguration.class)
+                .withPropertyValues("upload.max-file-size-bytes=2048", "upload.max-chunk-size-bytes=1024",
+                        "upload.max-reserved-bytes=4096", "upload.max-concurrent-chunks=4",
+                        "upload.inactivity-ttl=P30D", "upload.result-ttl=P30D", "upload.maintenance-interval=PT5M");
+        for (int value : new int[]{0, -1}) runner.withPropertyValues("upload.max-concurrent-finalizations=" + value)
+                .run(context -> assertThat(context).hasFailed());
+        runner.withPropertyValues("upload.max-concurrent-finalizations=2")
+                .run(context -> assertThat(context).hasNotFailed());
     }
 
     @Test

@@ -33,6 +33,7 @@ class UploadSessionProcessSmokeTest {
     private int port;
     private int starts;
     private String token;
+    private Path processLog;
 
     @Test
     void realHttpSurvivesDisconnectLostResponseAndTwoForcedProcessRestarts() throws Exception {
@@ -77,8 +78,26 @@ class UploadSessionProcessSmokeTest {
             start(false);
             assertThat(json(send("GET", path, null, null)).get("confirmedOffset").asLong()).isEqualTo(1024);
             assertThat(patch(path, 1024, Arrays.copyOfRange(bytes, 1024, bytes.length)).statusCode()).isEqualTo(200);
-            assertThat(send("POST", path + "/complete", null, null).statusCode()).isEqualTo(202);
+            Files.writeString(workspace.resolve("signal.armed"), "pause after COMMIT");
+            var completing = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try { send("POST", path + "/complete", null, null); }
+                catch (Exception expectedOnKill) { }
+            });
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10))
+                    .until(() -> Files.exists(workspace.resolve("signal.committed")));
+            try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                 var query = connection.prepareStatement("select state,finalization_attempts from upload_sessions where id=?::uuid")) {
+                query.setString(1, id);
+                try (var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo("FINALIZING");
+                    assertThat(rows.getInt(2)).isZero();
+                    System.out.println("P03.2 process barrier: FINALIZING committed, attempts=0, signal not sent");
+                }
+            }
             kill();
+            completing.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            Files.delete(workspace.resolve("signal.armed"));
             // Прерванная физическая публикация: журнал уже зафиксирован, Library-транзакция отсутствует.
             Path destination = storage.resolve("1/files/smoke.bin");
             Files.createDirectories(destination.getParent());
@@ -97,6 +116,15 @@ class UploadSessionProcessSmokeTest {
             assertThat(json(send("POST", path + "/complete", null, null)).get("result").get("id").asLong()).isEqualTo(fileId);
             assertThat(send("DELETE", path, null, null).statusCode()).isEqualTo(409);
             assertThat(Files.readAllBytes(destination)).isEqualTo(bytes);
+            try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                 var query = connection.prepareStatement("select publication_path,cleaned from upload_sessions where id=?::uuid")) {
+                query.setString(1, id);
+                try (var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isNull();
+                    assertThat(rows.getBoolean(2)).isTrue();
+                }
+            }
             try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
                  var result = connection.createStatement().executeQuery("SELECT count(*) FROM file_item")) {
                 result.next();
@@ -164,12 +192,14 @@ class UploadSessionProcessSmokeTest {
         try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
         assertThat(port).isNotEqualTo(8080);
         Path log = workspace.resolve("server-" + (++starts) + ".log");
+        processLog = log;
         List<String> arguments = List.of("-cp", System.getProperty("photocloud.test.classpath"),
-                "ru.tbcarus.photocloudserver.PhotoCloudServerApplication", "--spring.profiles.active=test", "--server.port=" + port,
+                "ru.tbcarus.photocloudserver.service.upload.UploadCrashTestApplication", "--spring.profiles.active=test", "--server.port=" + port,
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(), "--spring.datasource.username=" + POSTGRES.getUsername(),
                 "--spring.datasource.password=" + POSTGRES.getPassword(), "--storage.root=" + workspace.resolve("storage"),
                 "--storage.temp-dir=" + workspace.resolve("storage/tmp"), "--storage.max-file-size-bytes=" + (finalize ? 52428800 : 1024),
-                "--upload.maintenance-interval=" + (finalize ? "PT0.2S" : "PT1H"), "--logging.level.root=WARN");
+                "--upload.maintenance-interval=PT24H", "--logging.level.root=WARN",
+                "--test.suppress-signals=" + !finalize, "--test.signal-barrier=" + workspace.resolve("signal"));
         Path argFile = workspace.resolve("java-" + starts + ".args");
         Files.write(argFile, arguments.stream().map(value -> "\"" + value.replace("\\", "/").replace("\"", "\\\"") + "\"").toList());
         Files.createFile(log);
@@ -199,6 +229,9 @@ class UploadSessionProcessSmokeTest {
             assertThat(server.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             server = null;
             logCopy.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            Path logs = Path.of("build", "p032-process-logs", workspace.getFileName().toString());
+            Files.createDirectories(logs);
+            Files.copy(processLog, logs.resolve(processLog.getFileName()), StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
