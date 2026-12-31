@@ -64,7 +64,8 @@ public class EmailService {
             mailSender.send(message);
         } catch (MessagingException | MailException | TemplateEngineException e) {
             // Ошибка формирования или отправки: сохранённые данные не откатываются, клиент получает 503.
-            log.error("{} email for user {} was not sent", emailRequest.getType(), emailRequest.getUser().getId(), e);
+            // Ответ SMTP в исключении может содержать адрес и содержимое письма; сохраняем только штатное сообщение.
+            log.error("{} email for user {} was not sent", emailRequest.getType(), emailRequest.getUser().getId());
             throw new EmailSendException(emailRequest.getType(), e);
         }
     }

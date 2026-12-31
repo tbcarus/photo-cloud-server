@@ -29,6 +29,9 @@ class MailConfigTest {
     @Test
     void javaMailSenderGetsSmtpTimeoutsFromApplicationYml() {
         contextRunner.run(context -> {
+            assertThat(((JavaMailSenderImpl) context.getBean(JavaMailSender.class)).getSession().getDebug()).isFalse();
+            assertThat(((JavaMailSenderImpl) context.getBean(JavaMailSender.class))
+                    .getJavaMailProperties().getProperty("mail.debug")).isNull();
             Properties properties = ((JavaMailSenderImpl) context.getBean(JavaMailSender.class)).getJavaMailProperties();
             assertThat(properties.getProperty("mail.smtp.connectiontimeout")).isEqualTo("5000");
             assertThat(properties.getProperty("mail.smtp.timeout")).isEqualTo("5000");
